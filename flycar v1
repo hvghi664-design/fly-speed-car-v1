@@ -1,0 +1,687 @@
+-- FlyCar Menu (LocalScript) - dán vào StarterPlayer > StarterPlayerScripts
+-- MENU -> Bật fly. Ngồi trên vật không bị Anchored thì vật bay theo, không ngồi thì nhân vật bay.
+-- MENU -> Bật tăng tốc (tự tắt fly). Ngồi lên xe rồi lái, hoặc giữ nút GA.
+-- PC: W A S D di chuyển, E lên, Q xuống
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+
+local player = Players.LocalPlayer
+
+local TURN_SPEED = 1.0   -- tốc độ quay đầu khi đang ngồi (radian/giây)
+local MAX_SPEED = 1000   -- giới hạn để xe không văng khỏi bản đồ
+local ACCEL = 150        -- gia tốc khi tăng tốc xe (stud/giây mỗi giây)
+
+local speed = 60
+local mode = "arrows"    -- "arrows" hoặc "stick"
+local flying, editing = false, false
+local seat, root, flyer, attachment, velocity, align, connection
+local yaw = 0
+
+local boostSpeed = 120
+local boosting, boostConnection = false, nil
+local boostSeat, boostParts = nil, {}
+
+local held = {}                  -- nút đang giữ: held.forward = input
+local stickInput, stickVector = nil, Vector2.zero
+local dragInput, dragTarget, dragLast = nil, nil, nil
+local selected
+
+---------------------------------------------------------------- Tạo giao diện
+local gui = Instance.new("ScreenGui")
+gui.Name = "FlyCarMenu"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.DisplayOrder = 10
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local function round(obj, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = r or UDim.new(0, 10)
+	c.Parent = obj
+end
+
+local function newButton(parent, text, size, position)
+	local b = Instance.new("TextButton")
+	b.Size = size
+	b.Position = position or UDim2.new()
+	b.Text = text
+	b.Font = Enum.Font.SourceSansBold
+	b.TextSize = 18
+	b.TextColor3 = Color3.new(1, 1, 1)
+	b.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+	b.BackgroundTransparency = 0.15
+	b.AutoButtonColor = true
+	b.Parent = parent
+	round(b)
+	return b
+end
+
+local movable = {}  -- mọi thứ có thể kéo / đổi cỡ
+local owner = {}    -- nút con -> nhóm chứa nó (để kéo cả cụm)
+
+local GREEN = Color3.fromRGB(40, 160, 90)
+local GRAY = Color3.fromRGB(55, 55, 70)
+local DARK = Color3.fromRGB(22, 22, 28)
+
+local function register(obj, x, y)
+	obj.AnchorPoint = Vector2.new(0.5, 0.5)
+	obj.Position = UDim2.fromScale(x, y)
+	local scale = Instance.new("UIScale")
+	scale.Parent = obj
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(255, 210, 0)
+	stroke.Thickness = 3
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	stroke.Enabled = false
+	stroke.Parent = obj
+	movable[obj] = { home = obj.Position, scale = scale, stroke = stroke }
+	owner[obj] = obj
+end
+
+local function newFrame(parent, size, position, color, transparency)
+	local f = Instance.new("Frame")
+	f.Size = size
+	f.Position = position or UDim2.new()
+	f.BackgroundColor3 = color or DARK
+	f.BackgroundTransparency = transparency or 0
+	f.BorderSizePixel = 0
+	f.Parent = parent
+	round(f, UDim.new(0, 14))
+	return f
+end
+
+local function newLabel(parent, text, size, position)
+	local l = Instance.new("TextLabel")
+	l.Size = size
+	l.Position = position
+	l.BackgroundTransparency = 1
+	l.Text = text
+	l.Font = Enum.Font.GothamBold
+	l.TextSize = 15
+	l.TextColor3 = Color3.new(1, 1, 1)
+	l.Parent = parent
+	return l
+end
+
+-- Nút MENU
+local menuButton = newButton(gui, "☰ MENU", UDim2.fromOffset(90, 42))
+register(menuButton, 0.9, 0.12)
+
+-- Bảng menu: 2 cột (Bay | Tăng tốc xe), kéo thanh tiêu đề để dời
+local menu = newFrame(gui, UDim2.fromOffset(420, 250), UDim2.fromScale(0.5, 0.5), DARK, 0.05)
+menu.AnchorPoint = Vector2.new(0.5, 0.5)
+menu.Visible = false
+menu.ZIndex = 5
+menu.Active = true
+
+-- thu nhỏ menu nếu màn hình điện thoại hẹp
+local menuScale = Instance.new("UIScale")
+menuScale.Parent = menu
+local function fitMenu()
+	local screen = gui.AbsoluteSize
+	if screen.X > 0 and screen.Y > 0 then
+		menuScale.Scale = math.min(1, (screen.X - 16) / 420, (screen.Y - 16) / 250)
+	end
+end
+gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(fitMenu)
+fitMenu()
+
+local title = newLabel(menu, "  FLYCAR MENU  (kéo để dời)", UDim2.new(1, -52, 0, 40), UDim2.fromOffset(8, 4))
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Active = true
+local closeButton = newButton(menu, "✕", UDim2.fromOffset(36, 32), UDim2.new(1, -44, 0, 8))
+closeButton.BackgroundColor3 = Color3.fromRGB(190, 60, 60)
+
+-- một cột: tiêu đề, nút bật/tắt, ô nhập số kèm nút - +
+local function column(x, heading, value)
+	local f = newFrame(menu, UDim2.fromOffset(196, 144), UDim2.fromOffset(x, 48), Color3.fromRGB(36, 36, 46))
+	newLabel(f, heading, UDim2.new(1, 0, 0, 28), UDim2.fromOffset(0, 2))
+	local toggle = newButton(f, "", UDim2.fromOffset(180, 46), UDim2.fromOffset(8, 32))
+	local minus = newButton(f, "−", UDim2.fromOffset(40, 42), UDim2.fromOffset(8, 90))
+	local plus = newButton(f, "+", UDim2.fromOffset(40, 42), UDim2.fromOffset(148, 90))
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.fromOffset(88, 42)
+	box.Position = UDim2.fromOffset(54, 90)
+	box.Text = tostring(value)
+	box.PlaceholderText = "Tốc độ"
+	box.ClearTextOnFocus = false
+	box.Font = Enum.Font.GothamBold
+	box.TextSize = 18
+	box.TextColor3 = Color3.new(1, 1, 1)
+	box.BackgroundColor3 = Color3.fromRGB(80, 80, 100)
+	box.Parent = f
+	round(box)
+	return toggle, box, minus, plus
+end
+
+local flyButton, speedBox, flyMinus, flyPlus = column(10, "✈ BAY", speed)
+local boostButton, boostBox, boostMinus, boostPlus = column(214, "🚗 TĂNG TỐC XE", boostSpeed)
+
+local modeButton = newButton(menu, "", UDim2.fromOffset(196, 42), UDim2.fromOffset(10, 200))
+local editButton = newButton(menu, "✥ Sắp xếp nút", UDim2.fromOffset(196, 42), UDim2.fromOffset(214, 200))
+
+-- Cụm mũi tên: kéo 1 lần là dời cả 4 nút
+local function control(parent, text, size, position)
+	local b = newButton(parent, text, size, position)
+	b.TextSize = 28
+	b.BackgroundColor3 = DARK
+	b.BackgroundTransparency = 0.3
+	b.AutoButtonColor = false
+	round(b)
+	b:FindFirstChildOfClass("UICorner").CornerRadius = UDim.new(1, 0)
+	local outline = Instance.new("UIStroke")
+	outline.Color = Color3.new(1, 1, 1)
+	outline.Transparency = 0.4
+	outline.Thickness = 2
+	outline.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	outline.Parent = b
+	return b
+end
+
+local function group(size, x, y)
+	local f = newFrame(gui, size, nil, DARK, 1)
+	f.Active = true
+	register(f, x, y)
+	return f
+end
+
+local pad = group(UDim2.fromOffset(192, 192), 0.16, 0.68)
+local KEY = UDim2.fromOffset(64, 64)
+local arrows = {
+	forward = control(pad, "▲", KEY, UDim2.fromOffset(64, 0)),
+	back    = control(pad, "▼", KEY, UDim2.fromOffset(64, 128)),
+	left    = control(pad, "◀", KEY, UDim2.fromOffset(0, 64)),
+	right   = control(pad, "▶", KEY, UDim2.fromOffset(128, 64)),
+}
+
+local lift = group(UDim2.fromOffset(72, 156), 0.88, 0.55)
+local upButton = control(lift, "⬆", UDim2.fromOffset(72, 72), UDim2.fromOffset(0, 0))
+local downButton = control(lift, "⬇", UDim2.fromOffset(72, 72), UDim2.fromOffset(0, 84))
+
+local leaveButton = control(gui, "RỜI\nGHẾ", UDim2.fromOffset(64, 64))
+leaveButton.TextSize = 14
+register(leaveButton, 0.74, 0.62)
+
+local gasButton = control(gui, "GA\n▲▲", UDim2.fromOffset(84, 84))
+gasButton.TextSize = 20
+gasButton.BackgroundColor3 = GREEN
+register(gasButton, 0.82, 0.42)
+
+for _, b in pairs(arrows) do owner[b] = pad end
+owner[upButton], owner[downButton] = lift, lift
+
+-- Nút tròn (kéo bằng tay)
+local stick = newButton(gui, "", UDim2.fromOffset(150, 150))
+stick.BackgroundTransparency = 0.5
+stick.AutoButtonColor = false
+stick:FindFirstChildOfClass("UICorner").CornerRadius = UDim.new(1, 0)
+register(stick, 0.16, 0.68)
+
+local knob = Instance.new("Frame")
+knob.AnchorPoint = Vector2.new(0.5, 0.5)
+knob.Position = UDim2.fromScale(0.5, 0.5)
+knob.Size = UDim2.fromScale(0.4, 0.4)
+knob.BackgroundColor3 = Color3.new(1, 1, 1)
+knob.BackgroundTransparency = 0.2
+knob.Parent = stick
+round(knob, UDim.new(1, 0))
+
+-- Bảng sắp xếp nút
+local editPanel = newFrame(gui, UDim2.fromOffset(344, 92), UDim2.new(0.5, 0, 0, 8), DARK, 0.05)
+editPanel.AnchorPoint = Vector2.new(0.5, 0)
+editPanel.Visible = false
+editPanel.ZIndex = 5
+newLabel(editPanel, "Kéo nút bằng ngón tay để di chuyển", UDim2.new(1, 0, 0, 34), UDim2.new())
+
+local function panelButton(text, x)
+	return newButton(editPanel, text, UDim2.fromOffset(76, 46), UDim2.fromOffset(x, 36))
+end
+local smaller = panelButton("Nhỏ −", 8)
+local bigger = panelButton("To +", 92)
+local reset = panelButton("Đặt lại", 176)
+local done = panelButton("✔ Xong", 260)
+done.BackgroundColor3 = GREEN
+
+---------------------------------------------------------------- Hiển thị
+local holdButtons = { arrows.forward, arrows.back, arrows.left, arrows.right, upButton, downButton }
+
+local function releaseAll()
+	table.clear(held)
+	for _, b in ipairs(holdButtons) do b.BackgroundColor3 = DARK end
+	stickInput, stickVector = nil, Vector2.zero
+	knob.Position = UDim2.fromScale(0.5, 0.5)
+end
+
+local function refresh()
+	local show = flying or editing
+	pad.Visible = show and mode == "arrows"
+	stick.Visible = show and mode == "stick"
+	lift.Visible = show
+	local humanoid = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+	gasButton.Visible = editing or (boosting and humanoid ~= nil and humanoid.SeatPart ~= nil)
+	leaveButton.Visible = editing or (flying and flyer ~= nil and flyer.SeatPart ~= nil)
+	editPanel.Visible = editing
+	flyButton.Text = flying and "ĐANG BẬT" or "ĐANG TẮT"
+	flyButton.BackgroundColor3 = flying and GREEN or GRAY
+	boostButton.Text = boosting and "ĐANG BẬT" or "ĐANG TẮT"
+	boostButton.BackgroundColor3 = boosting and GREEN or GRAY
+	modeButton.Text = mode == "arrows" and "Điều khiển: Mũi tên" or "Điều khiển: Nút tròn"
+	-- ẩn cần điều khiển mặc định khi đang bay để không đè lên nhau
+	GuiService.TouchControlsEnabled = not show
+end
+
+local function select(obj)
+	if selected then movable[selected].stroke.Enabled = false end
+	selected = obj
+	if obj then movable[obj].stroke.Enabled = true end
+end
+
+local function move(obj, dx, dy)
+	local screen = gui.AbsoluteSize
+	local p = obj.Position
+	obj.Position = UDim2.fromScale(
+		math.clamp(p.X.Scale + dx / screen.X, 0.03, 0.97),
+		math.clamp(p.Y.Scale + dy / screen.Y, 0.05, 0.95)
+	)
+end
+
+---------------------------------------------------------------- Bay
+local function detach()
+	if velocity then velocity:Destroy() velocity = nil end
+	if align then align:Destroy() align = nil end
+	if attachment then attachment:Destroy() attachment = nil end
+	root = nil
+end
+
+local function yawOf(vector)
+	return math.atan2(-vector.X, -vector.Z)
+end
+
+-- gắn lực bay vào ghế (mang theo cả vật) hoặc vào nhân vật
+local function attachTo(currentSeat)
+	detach()
+	seat = currentSeat
+
+	local target = seat or (flyer.Parent and flyer.Parent:FindFirstChild("HumanoidRootPart"))
+	if not target then return end
+	if seat and seat.AssemblyRootPart and seat.AssemblyRootPart.Anchored then
+		return  -- vật bị cố định dưới đất thì không bay được
+	end
+	root = target
+	yaw = yawOf(root.CFrame.LookVector)
+
+	attachment = Instance.new("Attachment")
+	attachment.Parent = root
+
+	velocity = Instance.new("LinearVelocity")
+	velocity.Attachment0 = attachment
+	velocity.RelativeTo = Enum.ActuatorRelativeTo.World
+	velocity.MaxForce = math.huge
+	velocity.VectorVelocity = Vector3.zero
+	velocity.Parent = root
+
+	align = Instance.new("AlignOrientation")
+	align.Mode = Enum.OrientationAlignmentMode.OneAttachment
+	align.Attachment0 = attachment
+	align.MaxTorque = math.huge
+	align.Responsiveness = seat and 25 or 80
+	align.CFrame = CFrame.Angles(0, yaw, 0)
+	align.Parent = root
+end
+
+local function stopFly()
+	flying = false
+	releaseAll()
+	if connection then connection:Disconnect() connection = nil end
+	detach()
+	if flyer then flyer.AutoRotate = true end
+	seat, flyer = nil, nil
+	refresh()
+end
+
+local function axis(positive, negative)
+	return (positive and 1 or 0) - (negative and 1 or 0)
+end
+
+local function key(code)
+	return not UserInputService:GetFocusedTextBox() and UserInputService:IsKeyDown(code)
+end
+
+local function step(dt)
+	if flyer.Health <= 0 then
+		stopFly()
+		return
+	end
+
+	-- vừa ngồi vào ghế hoặc vừa rời ghế: chuyển sang bay kiểu mới, không tắt fly
+	if flyer.SeatPart ~= seat then
+		attachTo(flyer.SeatPart)
+		refresh()
+	end
+	if not root or not root.Parent then return end
+
+	local forward = axis(key(Enum.KeyCode.W), key(Enum.KeyCode.S))
+	local side = axis(key(Enum.KeyCode.D), key(Enum.KeyCode.A))
+	if mode == "arrows" then
+		forward += axis(held.forward, held.back)
+		side += axis(held.right, held.left)
+	else
+		forward += -stickVector.Y
+		side += stickVector.X
+	end
+	forward = math.clamp(forward, -1, 1)
+	side = math.clamp(side, -1, 1)
+
+	local camera = workspace.CurrentCamera
+	local look = camera.CFrame.LookVector
+	local hasLook = Vector2.new(look.X, look.Z).Magnitude > 0.01
+	local move = Vector3.zero
+
+	if mode == "stick" then
+		-- xoay camera tới đâu, nhân vật / xe quay theo tới đó
+		if hasLook then yaw = yawOf(look) end
+		local r = CFrame.Angles(0, yaw, 0)
+		move = r.LookVector * forward + r.RightVector * side
+	elseif seat then
+		-- đang ngồi: trái phải quay đầu từ từ
+		yaw -= side * TURN_SPEED * dt
+		move = CFrame.Angles(0, yaw, 0).LookVector * forward
+	else
+		-- không ngồi: như đi trên đất, bấm hướng nào quay mặt về hướng đó
+		if hasLook then
+			local r = CFrame.Angles(0, yawOf(look), 0)
+			move = r.LookVector * forward + r.RightVector * side
+			if move.Magnitude > 0.01 then yaw = yawOf(move) end
+		end
+	end
+	if move.Magnitude > 1 then move = move.Unit end
+
+	local vertical = axis(held.up or key(Enum.KeyCode.E), held.down or key(Enum.KeyCode.Q))
+	align.CFrame = CFrame.Angles(0, yaw, 0)
+	velocity.VectorVelocity = move * speed + Vector3.new(0, vertical * speed, 0)
+end
+
+---------------------------------------------------------------- Tăng tốc xe
+-- gom mọi khối nối với ghế (thân xe, bánh xe...) qua mối hàn / khớp
+local function vehicleParts(start)
+	local seen, list, queue = {}, {}, { start }
+	local visited = { [start] = true }
+	while #queue > 0 do
+		local part = table.remove(queue)
+		if not part.Anchored then
+			local assembly = part.AssemblyRootPart
+			if assembly and not seen[assembly] then
+				seen[assembly] = true
+				table.insert(list, assembly)
+			end
+			for _, joint in ipairs(part:GetJoints()) do
+				local a, b
+				if joint:IsA("Constraint") then
+					a = joint.Attachment0 and joint.Attachment0.Parent
+					b = joint.Attachment1 and joint.Attachment1.Parent
+				elseif joint:IsA("JointInstance") or joint:IsA("WeldConstraint") then
+					a, b = joint.Part0, joint.Part1
+				end
+				for _, other in ipairs({ a, b }) do
+					if other and other:IsA("BasePart") and not visited[other] then
+						visited[other] = true
+						table.insert(queue, other)
+					end
+				end
+			end
+		end
+	end
+	return list
+end
+
+local function boostStep(dt)
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then return end
+
+	local current = humanoid.SeatPart
+	if current ~= boostSeat then
+		boostSeat = current
+		boostParts = current and vehicleParts(current) or {}
+		held.gas = nil
+		refresh()
+	end
+	if not current or editing then return end
+	local body = current.AssemblyRootPart
+	if not body or body.Anchored then return end
+
+	-- ga: nút GA, W/S, hoặc cần điều khiển của VehicleSeat
+	local throttle = axis(held.gas or key(Enum.KeyCode.W), key(Enum.KeyCode.S))
+	if throttle == 0 and current:IsA("VehicleSeat") then
+		throttle = current.ThrottleFloat
+	end
+	if math.abs(throttle) < 0.1 then return end
+
+	local look = current.CFrame.LookVector
+	local flat = Vector3.new(look.X, 0, look.Z)
+	if flat.Magnitude < 0.01 then return end
+	local direction = flat.Unit * math.sign(throttle)
+
+	local v = body.AssemblyLinearVelocity
+	local along = v:Dot(direction)
+	if along >= boostSpeed then return end
+	local target = math.min(boostSpeed, along + ACCEL * dt)
+	local change = direction * target - Vector3.new(v.X, 0, v.Z)
+
+	for _, part in ipairs(boostParts) do
+		if part.Parent then
+			part.AssemblyLinearVelocity += change
+		end
+	end
+end
+
+local function stopBoost()
+	boosting = false
+	held.gas = nil
+	if boostConnection then boostConnection:Disconnect() boostConnection = nil end
+	boostSeat, boostParts = nil, {}
+	refresh()
+end
+
+local function startBoost()
+	if flying then stopFly() end  -- bật tăng tốc thì tự tắt fly
+	boosting = true
+	boostConnection = RunService.Heartbeat:Connect(boostStep)
+	menu.Visible = false
+	refresh()
+end
+
+local function startFly()
+	if boosting then stopBoost() end
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then return end
+
+	flyer = humanoid
+	flying = true
+	humanoid.AutoRotate = false
+	attachTo(humanoid.SeatPart)
+	connection = RunService.Heartbeat:Connect(step)
+
+	menu.Visible = false
+	refresh()
+end
+
+local function leaveSeat()
+	local humanoid = flyer
+	if not (flying and humanoid and humanoid.SeatPart) then return end
+	humanoid.Sit = false
+	humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+	-- nhấc nhân vật lên để không bị ngồi lại ngay
+	task.delay(0.15, function()
+		local character = humanoid.Parent
+		if character and not humanoid.SeatPart then
+			character:PivotTo(character:GetPivot() + Vector3.new(0, 6, 0))
+		end
+	end)
+end
+
+---------------------------------------------------------------- Cảm ứng
+local function isPress(input)
+	return input.UserInputType == Enum.UserInputType.Touch
+		or input.UserInputType == Enum.UserInputType.MouseButton1
+end
+
+local function sameInput(a, b)
+	return a == b or (a ~= nil and a.UserInputType == Enum.UserInputType.MouseButton1
+		and b.UserInputType == Enum.UserInputType.MouseButton1)
+end
+
+local function updateStick(input)
+	local radius = stick.AbsoluteSize.X / 2
+	local center = stick.AbsolutePosition + stick.AbsoluteSize / 2
+	local offset = Vector2.new(input.Position.X, input.Position.Y) - center
+	local v = offset / radius
+	if v.Magnitude > 1 then v = v.Unit end
+	stickVector = v
+	knob.Position = UDim2.fromScale(0.5 + v.X * 0.5, 0.5 + v.Y * 0.5)
+end
+
+local holdNames = {
+	[arrows.forward] = "forward", [arrows.back] = "back",
+	[arrows.left] = "left", [arrows.right] = "right",
+	[upButton] = "up", [downButton] = "down",
+	[gasButton] = "gas",
+}
+
+local menuDrag, menuLast = nil, nil
+
+title.InputBegan:Connect(function(input)
+	if not isPress(input) then return end
+	menuDrag = input
+	menuLast = Vector2.new(input.Position.X, input.Position.Y)
+end)
+
+for obj, parent in pairs(owner) do
+	obj.InputBegan:Connect(function(input)
+		if not isPress(input) then return end
+		if editing then
+			select(parent)
+			dragInput, dragTarget = input, parent
+			dragLast = Vector2.new(input.Position.X, input.Position.Y)
+		elseif obj == leaveButton then
+			leaveSeat()
+		elseif obj == stick then
+			stickInput = input
+			updateStick(input)
+		elseif holdNames[obj] then
+			held[holdNames[obj]] = input
+			if obj ~= gasButton then obj.BackgroundColor3 = GREEN end
+		end
+	end)
+end
+
+UserInputService.InputChanged:Connect(function(input)
+	local isMouse = input.UserInputType == Enum.UserInputType.MouseMovement
+	local function follows(source)
+		return source ~= nil and (input == source
+			or (isMouse and source.UserInputType == Enum.UserInputType.MouseButton1))
+	end
+	if follows(dragInput) then
+		local now = Vector2.new(input.Position.X, input.Position.Y)
+		move(dragTarget, now.X - dragLast.X, now.Y - dragLast.Y)
+		dragLast = now
+	elseif follows(stickInput) then
+		updateStick(input)
+	elseif follows(menuDrag) then
+		local now = Vector2.new(input.Position.X, input.Position.Y)
+		move(menu, now.X - menuLast.X, now.Y - menuLast.Y)
+		menuLast = now
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if sameInput(dragInput, input) then dragInput, dragTarget = nil, nil end
+	if sameInput(stickInput, input) then
+		stickInput, stickVector = nil, Vector2.zero
+		knob.Position = UDim2.fromScale(0.5, 0.5)
+	end
+	if sameInput(menuDrag, input) then menuDrag = nil end
+	for name, source in pairs(held) do
+		if sameInput(source, input) then held[name] = nil end
+	end
+	for obj, name in pairs(holdNames) do
+		if obj ~= gasButton and not held[name] then obj.BackgroundColor3 = DARK end
+	end
+end)
+
+---------------------------------------------------------------- Nút menu
+menuButton.Activated:Connect(function()
+	if not editing then menu.Visible = not menu.Visible end
+end)
+
+closeButton.Activated:Connect(function() menu.Visible = false end)
+
+flyButton.Activated:Connect(function()
+	if flying then stopFly() else startFly() end
+end)
+
+modeButton.Activated:Connect(function()
+	mode = mode == "arrows" and "stick" or "arrows"
+	releaseAll()
+	refresh()
+end)
+
+boostButton.Activated:Connect(function()
+	if boosting then stopBoost() else startBoost() end
+end)
+
+-- ô nhập số và nút − +
+local function bindSpeed(box, minus, plus, get, set)
+	local function apply(n)
+		if n and n == n then set(math.clamp(n, 0, MAX_SPEED)) end
+		box.Text = tostring(get())
+	end
+	box.FocusLost:Connect(function() apply(tonumber((box.Text:gsub(",", ".")))) end)
+	minus.Activated:Connect(function() apply(get() - 10) end)
+	plus.Activated:Connect(function() apply(get() + 10) end)
+end
+bindSpeed(speedBox, flyMinus, flyPlus,
+	function() return speed end, function(n) speed = n end)
+bindSpeed(boostBox, boostMinus, boostPlus,
+	function() return boostSpeed end, function(n) boostSpeed = n end)
+
+editButton.Activated:Connect(function()
+	editing = true
+	menu.Visible = false
+	releaseAll()
+	refresh()
+end)
+
+done.Activated:Connect(function()
+	editing = false
+	dragInput, dragTarget = nil, nil
+	select(nil)
+	refresh()
+end)
+
+local function resize(button, step)
+	button.Activated:Connect(function()
+		if not selected then return end
+		local s = movable[selected].scale
+		s.Scale = math.clamp(s.Scale + step, 0.5, 2.5)
+	end)
+end
+resize(bigger, 0.1)
+resize(smaller, -0.1)
+
+reset.Activated:Connect(function()
+	for obj, info in pairs(movable) do
+		obj.Position = info.home
+		info.scale.Scale = 1
+	end
+end)
+
+player.CharacterRemoving:Connect(function()
+	stopFly()
+	stopBoost()
+end)
+refresh()
